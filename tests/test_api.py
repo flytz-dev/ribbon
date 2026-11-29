@@ -16,8 +16,10 @@ USER = "tester"
 def clean_registry():
     """Isolate the global in-memory audit registry between tests."""
     main.AUDITS.clear()
+    main.SLIP_IMAGES.clear()
     yield
     main.AUDITS.clear()
+    main.SLIP_IMAGES.clear()
     main.app.dependency_overrides.clear()
 
 
@@ -275,6 +277,80 @@ def test_live_audit_pages_come_from_memory(client):
     main.AUDITS["live"] = _audit("processing", report=[{"Page": 1}])
 
     assert client.get("/api/v1/audits/live/pages").json() == [{"Page": 1}]
+
+
+def test_recent_slip_images_stay_in_memory_for_their_owner(client):
+    """Images of recent audits survive a page reload, but are never stored and stay private."""
+    storage.register_audit("recent", "2026-11-26T10:00:00", 300, "b.pdf", "c.pdf", USER)
+    main._remember_image("recent", USER, {"page": 1, "image": "data:image/jpeg;base64,x", "strategy": "1. Default",
+                                          "code_found": True, "amount_found": False})
+
+    images = client.get("/api/v1/audits/recent/images").json()
+
+    assert images == {"1": {"image": "data:image/jpeg;base64,x", "strategy": "1. Default",
+                            "code_found": True, "amount_found": False}}
+    assert storage.load_report("recent") == [], "images are not written to the database"
+
+    main.SLIP_IMAGES["recent"]["owner"] = "someone-else"
+    assert client.get("/api/v1/audits/recent/images").json() == {}
+
+
+def test_slip_image_memory_keeps_only_the_latest_audits():
+    for job in ("a", "b", "c", "d"):
+        main._remember_image(job, USER, {"page": 1, "image": "data:image/jpeg;base64,x"})
+    assert list(main.SLIP_IMAGES) == ["b", "c", "d"]
+
+    main.SLIP_IMAGES.clear()
+    for page in range(1, main.MAX_IMAGE_PAGES + 1):
+        main._remember_image("big", USER, {"page": page, "image": "x"})
+    main._remember_image("next", USER, {"page": 1, "image": "x"})
+    assert list(main.SLIP_IMAGES) == ["next"], "the page limit drops older audits first"
+
+
+def test_pause_and_resume_a_running_audit(client):
+    main.AUDITS["run"] = _audit("processing", owner=USER, resume=main._running_event())
+
+    assert client.post("/api/v1/audits/run/pause").json() == {"job_id": "run", "paused": True}
+    assert not main.AUDITS["run"]["resume"].is_set()
+    assert client.post("/api/v1/audits/run/resume").json() == {"job_id": "run", "paused": False}
+    assert main.AUDITS["run"]["resume"].is_set()
+
+
+def test_only_own_running_audits_can_be_paused(client):
+    main.AUDITS["done"] = _audit("completed", owner=USER)
+    main.AUDITS["other"] = _audit("processing", owner="someone-else")
+
+    assert client.post("/api/v1/audits/done/pause").status_code == 409
+    assert client.post("/api/v1/audits/other/pause").status_code == 404
+    assert client.post("/api/v1/audits/nope/pause").status_code == 404
+
+
+def test_paused_audit_reads_no_more_pages_and_paused_time_is_not_reading_time(monkeypatch, tmp_path):
+    import threading
+
+    def fake_stream(*_args, **_kwargs):
+        yield {"type": "start", "total_pages": 2}
+        for page in (1, 2):
+            yield {"type": "page", "page": page, "row": {"Page": page, "Overall Status": "OK"}}
+        yield {"type": "end", "elapsed_seconds": 100.0, "missing": []}
+
+    monkeypatch.setattr(main.engine, "stream_audit", fake_stream)
+    storage.register_audit("p", "2026-11-28T10:00:00", 300, "g.pdf", "l.pdf", USER)
+    main.AUDITS["p"] = _audit("processing", owner=USER, event_queue=queue.Queue(), report=[], missing=[],
+                              matched=0, mismatched=0, total_pages=None, resume=main._running_event(),
+                              paused_seconds=0.0)
+    main.AUDITS["p"]["resume"].clear()
+
+    worker = threading.Thread(target=main._execute_audit, args=("p", "g.pdf", "l.pdf", 300, str(tmp_path)))
+    worker.start()
+    time.sleep(0.3)
+    assert len(main.AUDITS["p"]["report"]) == 0, "nothing is read while paused"
+
+    main.AUDITS["p"]["resume"].set()
+    worker.join(timeout=5)
+    audit = main.AUDITS["p"]
+    assert audit["status"] == "completed" and len(audit["report"]) == 2
+    assert 99.0 < audit["duration_seconds"] < 99.8, "the paused time is taken out of the duration"
 
 
 def test_unknown_job_pages_return_404(client):
