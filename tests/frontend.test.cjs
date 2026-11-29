@@ -37,6 +37,7 @@ const rows = [
     'OCR ms': 2600, Review: '' },
 ];
 const missing = [{ line: 3, code: '118870', amount: '76,82' }];
+const serverImages = {};
 const metrics = [{
   dpi: 300, audits: 1, pages: 2, timed_pages: 2, avg_render_ms: 400, avg_ocr_ms: 1600, wall_seconds_per_page: 1.2,
   consensus_pages: 1, matched: 1, flagged: 1, document_discrepancies: 0, ocr_errors: 1, pending_review: 0,
@@ -84,6 +85,9 @@ function setup() {
       if (url.startsWith('/api/v1/audits?dpi=')) return respond({ job_id: 'sample', message: 'Audit started.' });
       if (url === '/api/v1/audits/sample/pages') return respond(rows);
       if (url === '/api/v1/audits/sample/missing') return respond(missing);
+      if (url === '/api/v1/audits/sample/images') return respond(serverImages);
+      if (url === '/api/v1/audits/sample/pause') return respond({ job_id: 'sample', paused: true });
+      if (url === '/api/v1/audits/sample/resume') return respond({ job_id: 'sample', paused: false });
       if (url === '/api/v1/audits/sample/pages/2/review') {
         return respond({ ...rows[1], Review: JSON.parse(options.body).verdict || '' });
       }
@@ -188,7 +192,7 @@ test('upload, stream, review, missing slips, CSV, and history remain connected',
   assert.equal(timers.size, 0);
 });
 
-test('slip images stay in memory for reopened audits of the session only', async () => {
+test('slip images of recent audits survive reopening and reloads', async () => {
   const { nodes, streams, context } = setup();
   await flush();
   nodes.get('loginForm').listeners.submit({ preventDefault() {} });
@@ -218,10 +222,43 @@ test('slip images stay in memory for reopened audits of the session only', async
   await context.openAudit({ job_id: 'sample', total_pages: 2, created_at: '2026-09-30T10:00:00', dpi: 300 });
   assert.match(nodes.get('viewer').innerHTML, /não são guardadas/);
 
+  // After a reload the page's memory is empty, but the server still holds recent images.
+  serverImages['1'] = { image: 'data:image/jpeg;base64,fromserver', strategy: '1. Default', code_found: true, amount_found: true };
+  await context.openAudit({ job_id: 'sample', total_pages: 2, created_at: '2026-09-30T10:00:00', dpi: 300 });
+  assert.match(nodes.get('viewer').innerHTML, /base64,fromserver/);
+  delete serverImages['1'];
+
   // Only the latest audits are kept: a fourth one drops the oldest.
   const images = vm.runInContext('sessionImages', context);
   for (const job of ['a', 'b', 'c', 'd']) context.rememberImage(job, { page: 1, image: 'data:image/jpeg;base64,x' });
   assert.deepEqual([...images.keys()], ['b', 'c', 'd']);
+});
+
+test('a running audit can be paused and resumed', async () => {
+  const { nodes, requests, streams, timers } = setup();
+  await flush();
+  nodes.get('loginForm').listeners.submit({ preventDefault() {} });
+  await flush();
+  await nodes.get('auditForm').listeners.submit({ preventDefault() {} });
+  streams[0].onmessage({ data: JSON.stringify({ type: 'start', total_pages: 2, reference_count: 3, dpi: 300 }) });
+  assert.equal(nodes.get('pause-button').hidden, false);
+  assert.equal(timers.size, 1);
+
+  await nodes.get('pause-button').listeners.click();
+  assert.ok(requests.some((request) => request.method === 'POST' && request.url === '/api/v1/audits/sample/pause'));
+  assert.equal(nodes.get('pause-button').textContent, 'Prosseguir');
+  assert.equal(nodes.get('live-tag').textContent, 'Pausada');
+  assert.equal(timers.size, 0, 'the clock stops while paused');
+  streams[0].onmessage({ data: JSON.stringify({ type: 'page', page: 1, row: rows[0] }) });
+  assert.match(nodes.get('statusText').textContent, /interrompida/, 'pages still being read keep the paused message');
+
+  await nodes.get('pause-button').listeners.click();
+  assert.ok(requests.some((request) => request.url === '/api/v1/audits/sample/resume'));
+  assert.equal(nodes.get('pause-button').textContent, 'Interromper');
+  assert.equal(timers.size, 1);
+
+  streams[0].onmessage({ data: JSON.stringify({ type: 'end', total_pages: 2, elapsed_seconds: 3, missing }) });
+  assert.equal(nodes.get('pause-button').hidden, true);
 });
 
 test('metrics compare resolutions and feed the dashboard', async () => {

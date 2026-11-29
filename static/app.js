@@ -50,6 +50,7 @@ let currentJobId = null;
 let selectedPage = null;
 
 let timerInterval = null;
+let paused = false;
 let elapsedSeconds = 0;
 
 function escapeHtml(value) {
@@ -250,6 +251,7 @@ auditForm.addEventListener("submit", async (event) => {
 
 const PANEL_STATES = {
   live: ["Auditoria em andamento", "Ao vivo", "live"],
+  paused: ["Auditoria pausada", "Pausada", ""],
   done: ["Auditoria concluída", "Concluída", "ok"],
   stopped: ["Auditoria interrompida", "Interrompida", "error"],
   history: ["Relatório da auditoria", "Histórico", ""],
@@ -270,6 +272,7 @@ function resetPanel() {
   $("ind-page-time").textContent = "—";
   pages.clear();
   selectedPage = null;
+  $("pause-button").hidden = true;
   tableBody.innerHTML = "";
   counters = { processed: 0, matched: 0, mismatched: 0, total: null };
   updateIndicators();
@@ -291,12 +294,8 @@ function resetPanel() {
   panel.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
-function followAudit(jobId) {
-  currentJobId = jobId;
-  setPanelState("live");
-  statusText.textContent = "Convertendo o PDF e lendo a lista de consulta…";
-  startButton.textContent = "Auditoria em andamento…";
-
+function startTimer() {
+  clearInterval(timerInterval);
   timerInterval = setInterval(() => {
     elapsedSeconds++;
     $("ind-time").textContent = formatClock(elapsedSeconds);
@@ -304,6 +303,44 @@ function followAudit(jobId) {
       $("ind-page-time").textContent = decimal(elapsedSeconds / counters.processed);
     }
   }, 1000);
+}
+
+/* Pause and resume a running audit; pages already being read still arrive. */
+$("pause-button").addEventListener("click", async () => {
+  if (!eventSource || !currentJobId) return;
+  const button = $("pause-button");
+  const action = paused ? "resume" : "pause";
+  button.disabled = true;
+  try {
+    const response = await api(`/api/v1/audits/${currentJobId}/${action}`, { method: "POST" });
+    if (!response.ok) throw new Error(action);
+    paused = !paused;
+    if (paused) {
+      clearInterval(timerInterval);
+      setPanelState("paused");
+      statusText.textContent = "Auditoria interrompida. As páginas que já estavam em leitura terminam; clique em Prosseguir para continuar.";
+    } else {
+      startTimer();
+      setPanelState("live");
+      statusText.textContent = `Conferindo… página ${counters.processed} de ${counters.total ?? "?"}`;
+    }
+    button.textContent = paused ? "Prosseguir" : "Interromper";
+  } catch {
+    notice.textContent = `Não foi possível ${paused ? "prosseguir com" : "interromper"} a auditoria.`;
+  }
+  button.disabled = false;
+});
+
+function followAudit(jobId) {
+  currentJobId = jobId;
+  setPanelState("live");
+  statusText.textContent = "Convertendo o PDF e lendo a lista de consulta…";
+  startButton.textContent = "Auditoria em andamento…";
+
+  paused = false;
+  $("pause-button").textContent = "Interromper";
+  $("pause-button").hidden = false;
+  startTimer();
 
   eventSource = new EventSource(`/api/v1/audits/${jobId}/events`);
 
@@ -346,6 +383,8 @@ function followAudit(jobId) {
 
 function finishAudit(jobId, hasResults) {
   clearInterval(timerInterval);
+  paused = false;
+  $("pause-button").hidden = true;
   if (eventSource) setPanelState(hasResults ? "done" : "stopped");
   if (eventSource) {
     eventSource.close();
@@ -444,6 +483,19 @@ async function loadHistory() {
   }
 }
 
+/** Images the server still holds in memory for a recent audit, or null. */
+async function serverImages(jobId) {
+  try {
+    const response = await api(`/api/v1/audits/${jobId}/images`);
+    if (!response.ok) return null;
+    const images = await response.json();
+    const entries = Object.entries(images || {});
+    return entries.length ? new Map(entries.map(([page, fields]) => [Number(page), fields])) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function openAudit(audit) {
   if (eventSource) return; // preserve the active audit session
 
@@ -468,8 +520,8 @@ async function openAudit(audit) {
   $("active-resolution").textContent = audit.dpi ? `${audit.dpi} DPI` : "—";
   $("active-profile").textContent = profileName(audit.profile);
 
-  // Stored rows have no images; those of an audit made earlier in this session are still in memory.
-  const kept = sessionImages.get(audit.job_id);
+  // Stored rows have no images; those of a recent audit are still in this page's or the server's memory.
+  const kept = sessionImages.get(audit.job_id) || await serverImages(audit.job_id);
   for (const row of rows) {
     const event = { page: row["Page"], row, ...(kept && kept.get(row["Page"])) };
     const mismatch = row["Overall Status"] === "ERROR";
@@ -501,8 +553,8 @@ async function openAudit(audit) {
 
   // Without images in memory, explain why instead of showing an empty preview.
   if (!kept) {
-    viewer.innerHTML = '<p class="empty">As imagens com os destaques do OCR não são guardadas:<br>' +
-      'elas ficam disponíveis só enquanto esta página estiver aberta, para as auditorias feitas nela.</p>';
+    viewer.innerHTML = '<p class="empty">As imagens com os destaques do OCR não são guardadas no banco:<br>' +
+      'ficam disponíveis só para as auditorias mais recentes, enquanto o servidor estiver ligado.</p>';
     $("caption-viewer").hidden = true;
   }
 }
@@ -520,7 +572,7 @@ function registerPage(event) {
 
   if (counters.total) {
     progressBar.style.width = `${(counters.processed / counters.total) * 100}%`;
-    statusText.textContent = `Conferindo… página ${event.page} de ${counters.total}`;
+    if (!paused) statusText.textContent = `Conferindo… página ${event.page} de ${counters.total}`;
   }
 
   pages.set(event.page, event);

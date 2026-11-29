@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from datetime import datetime
 import traceback
 
@@ -53,6 +54,15 @@ MAX_QUEUE_SIZE = 8           # events awaiting browser consumption
 CONSUMER_TIMEOUT_SECONDS = 60         # full queue timeout before abandoning the audit
 AUDIT_TTL_SECONDS = 60 * 60  # expire finished audits after one hour
 MAX_AUDITS = 20               # maximum retained audits, excluding running jobs
+PAUSE_LIMIT_SECONDS = 30 * 60  # a paused audit left alone this long is abandoned
+
+# Annotated slip images of the latest audits, held only in this process's memory so that
+# reopening an audit or reloading the page still shows them. They are never written to the
+# database or to disk and are lost when the server stops. Oldest audits are dropped first.
+MAX_IMAGE_AUDITS = 3
+MAX_IMAGE_PAGES = 300
+SLIP_IMAGES: OrderedDict = OrderedDict()  # job_id -> {"owner", "pages": {page: live-only fields}}
+_IMAGES_LOCK = threading.Lock()
 
 
 class AuditCreated(BaseModel):
@@ -164,10 +174,38 @@ def _purge_old_audits() -> None:
         AUDITS.pop(job_id, None)
 
 
+def _running_event() -> threading.Event:
+    """Set while the audit may read pages; cleared while it is paused."""
+    event = threading.Event()
+    event.set()
+    return event
+
+
+def _remember_image(job_id: str, owner, event: dict) -> None:
+    """Keep a page's annotated image in memory, within the audit and page limits."""
+    if not event.get("image"):
+        return
+    with _IMAGES_LOCK:
+        entry = SLIP_IMAGES.setdefault(job_id, {"owner": owner, "pages": {}})
+        entry["pages"][event["page"]] = {
+            key: event.get(key) for key in ("image", "strategy", "code_found", "amount_found")
+        }
+        while len(SLIP_IMAGES) > 1 and (
+            len(SLIP_IMAGES) > MAX_IMAGE_AUDITS
+            or sum(len(item["pages"]) for item in SLIP_IMAGES.values()) > MAX_IMAGE_PAGES
+        ):
+            oldest = next(iter(SLIP_IMAGES))
+            if oldest == job_id:
+                break
+            del SLIP_IMAGES[oldest]
+
+
 def _execute_audit(job_id: str, payment_slips_path: str, reference_path: str, dpi: int, temp_directory: str,
                    profile=None):
     """Run verification in a worker thread and publish per-page events."""
     audit = AUDITS[job_id]
+    audit.setdefault("resume", _running_event())
+    audit.setdefault("paused_seconds", 0.0)
     event_queue = audit["event_queue"]
     try:
         for event in engine.stream_audit(payment_slips_path, reference_path, dpi=dpi, profile=profile):
@@ -179,11 +217,15 @@ def _execute_audit(job_id: str, payment_slips_path: str, reference_path: str, dp
                     audit["mismatched"] += 1
 
                 _persist(storage.save_page, job_id, event["row"])
+                _remember_image(job_id, audit.get("owner"), event)
             elif event["type"] == "start":
                 audit["total_pages"] = event["total_pages"]
                 _persist(storage.update_status, job_id, "processing", event["total_pages"])
             elif event["type"] == "end":
                 audit["missing"] = event.get("missing", [])
+                # Time spent paused is not reading time.
+                if event.get("elapsed_seconds") is not None:
+                    event["elapsed_seconds"] = round(max(0.0, event["elapsed_seconds"] - audit["paused_seconds"]), 2)
                 audit["duration_seconds"] = event.get("elapsed_seconds")
                 _persist(storage.finish_audit, job_id, audit["duration_seconds"], audit["missing"])
                 # Publish the final event before closing the stream.
@@ -199,6 +241,15 @@ def _execute_audit(job_id: str, payment_slips_path: str, reference_path: str, dp
                 audit["status"] = "abandoned"
                 _drain_queue(event_queue)
                 return
+
+            # A paused audit stops asking for pages; the pages already being read finish first.
+            if not audit["resume"].is_set():
+                paused_at = time.monotonic()
+                if not audit["resume"].wait(PAUSE_LIMIT_SECONDS):
+                    audit["status"] = "abandoned"
+                    _drain_queue(event_queue)
+                    return
+                audit["paused_seconds"] += time.monotonic() - paused_at
 
         # Mark normal generator completion as completed.
         audit["status"] = "completed"
@@ -284,6 +335,8 @@ async def create_audit(
         "payment_slips_file": payment_slips.filename,
         "duration_seconds": None,
         "owner": username,
+        "resume": _running_event(),
+        "paused_seconds": 0.0,
         "created_at": datetime.now().isoformat(timespec="seconds"),
         # Use a monotonic clock for age calculations.
         "started_at": time.monotonic(),
@@ -493,6 +546,40 @@ def list_pages(job_id: str, username: str = Depends(auth.current_user)):
     """Return report rows for live or historical audits. Images are not persisted."""
     audit = _require_audit(job_id, username)
     return audit["report"] if audit else storage.load_report(job_id)
+
+
+@app.post("/api/v1/audits/{job_id}/pause", tags=["Audit"])
+def pause_audit(job_id: str, username: str = Depends(auth.current_user)):
+    """Pause a running audit; the pages already being read finish first."""
+    return _set_running(job_id, username, False)
+
+
+@app.post("/api/v1/audits/{job_id}/resume", tags=["Audit"])
+def resume_audit(job_id: str, username: str = Depends(auth.current_user)):
+    """Resume a paused audit from the next page."""
+    return _set_running(job_id, username, True)
+
+
+def _set_running(job_id: str, username: str, running: bool) -> dict:
+    audit = _live_audit(job_id, username)
+    if not audit:
+        raise HTTPException(status_code=404, detail="Audit not found.")
+    if audit["status"] != "processing":
+        raise HTTPException(status_code=409, detail="The audit is not running.")
+    resume = audit.setdefault("resume", _running_event())
+    resume.set() if running else resume.clear()
+    return {"job_id": job_id, "paused": not running}
+
+
+@app.get("/api/v1/audits/{job_id}/images", tags=["Audit"])
+def list_images(job_id: str, username: str = Depends(auth.current_user)):
+    """Annotated slip images still held in server memory for this audit, keyed by page."""
+    _require_audit(job_id, username)
+    with _IMAGES_LOCK:
+        entry = SLIP_IMAGES.get(job_id)
+        if not entry or entry["owner"] not in (None, username):
+            return {}
+        return {str(page): fields for page, fields in entry["pages"].items()}
 
 
 @app.get("/api/v1/audits/{job_id}/missing", response_model=list[MissingSlip], tags=["Audit"])
